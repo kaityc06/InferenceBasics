@@ -1,10 +1,3 @@
-"""Mamba-2 mixer (SSD prefill + recurrent step), trimmed down for use inside H-Net.
-
-Precision follows the official kernels: projections run in the model dtype (bf16),
-while the conv, the SSM scan/recurrence, the D skip and the gated RMSNorm are all
-computed in fp32 and rounded back to the model dtype at the end. The decode cache
-holds its states in the model dtype, just like the reference H-Net does.
-"""
 from dataclasses import dataclass
 
 import torch
@@ -224,7 +217,7 @@ class Mamba2Block(nn.Module):
 
         z, xBC, dt = self._split_proj(self.in_proj(u.squeeze(1)))   # (b, ·)
 
-        # causal convolution using the contents of the cache
+        # causal convolution using the cache's conv_state
         cache.conv_state.copy_(torch.roll(cache.conv_state, shifts=-1, dims=-1))
         cache.conv_state[..., -1] = xBC
         w = self.conv1d.weight.squeeze(1).float()              # (conv_dim, d_conv)
