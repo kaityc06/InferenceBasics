@@ -1,4 +1,10 @@
-import math
+"""Mamba-2 mixer (SSD prefill + recurrent step), trimmed down for use inside H-Net.
+
+Precision follows the official kernels: projections run in the model dtype (bf16),
+while the conv, the SSM scan/recurrence, the D skip and the gated RMSNorm are all
+computed in fp32 and rounded back to the model dtype at the end. The decode cache
+holds its states in the model dtype, just like the reference H-Net does.
+"""
 from dataclasses import dataclass
 
 import torch
@@ -16,25 +22,12 @@ initial_state: (b, h, p, n) or None
 returns Y: (b, l, h, p), final_state: (b, h, p, n)
 """
 
-# naive implementation: calculate the recurrence for each token
-def ssd_naive(X, A, B, C, initial_state=None):
-    b, l, h, p = X.shape
-    n = B.shape[-1]
-    state = (torch.zeros(b, h, p, n, dtype=X.dtype, device=X.device)
-             if initial_state is None else initial_state.clone())
-    ys = []
-    for t in range(l):
-        dA = torch.exp(A[:, t])
-        state = state * dA[..., None, None] + X[:, t, :, :, None] * B[:, t, :, None, :]
-        ys.append(torch.einsum("bhpn,bhn->bhp", state, C[:, t]))
-    return torch.stack(ys, dim=1), state
-
 # efficient implementation: split into chunk_size blocks
 def ssd_chunked(X, A, B, C, chunk_size, initial_state=None):
     b, l, h, p = X.shape
     n = B.shape[-1]
 
-    # pad to a multiple of chunk_size
+    # pad to a multiple of chunk_size (A=0, X=0 on the pad -> state passes through unchanged)
     pad = (-l) % chunk_size
     if pad:
         X = F.pad(X, (0, 0, 0, 0, 0, pad))
@@ -90,41 +83,38 @@ def segsum(x: torch.Tensor) -> torch.Tensor:
     return out.masked_fill(~causal, -torch.inf)
 
 
-
 class RMSNorm(nn.Module):
+    """x * rsqrt(mean(x^2) + eps) * w, all in fp32, cast back to the input dtype."""
+
     def __init__(self, d, eps=1e-5):
         super().__init__()
         self.eps = eps
         self.weight = nn.Parameter(torch.ones(d))
 
-    def forward(self, x):
-        x_f = x.float()
-        x_f = x_f * torch.rsqrt(x_f.pow(2).mean(-1, keepdim=True) + self.eps)
-        return x_f.to(x.dtype) * self.weight
+    def forward(self, x, out_dtype=None):
+        return self._norm(x.float()).to(out_dtype or x.dtype)
+
+    def _norm(self, x_f):
+        return x_f * torch.rsqrt(x_f.pow(2).mean(-1, keepdim=True) + self.eps) * self.weight.float()
 
 
 class RMSNormGated(RMSNorm):
     """Mamba2's output norm: RMSNorm(y * silu(z)) (gate applied before norm)."""
 
     def forward(self, x, z):
-        return super().forward(x * F.silu(z))
+        return self._norm(x.float() * F.silu(z.float())).to(x.dtype)
 
 
 @dataclass
 class Mamba2Config:
-    d_model: int = 256
-    n_layer: int = 4
-    vocab_size: int = 256
-    d_state: int = 64        # n
+    # defaults are H-Net's Mamba-2 layers (mamba_ssm defaults + the H-Net ssm_cfg)
+    d_model: int = 1024
+    d_state: int = 128       # n
     d_conv: int = 4
     expand: int = 2
-    headdim: int = 32        # p
+    headdim: int = 64        # p
     ngroups: int = 1         # g
-    chunk_size: int = 64
-    dt_min: float = 1e-3
-    dt_max: float = 1e-1
-    dt_init_floor: float = 1e-4
-    A_init_range: tuple = (1.0, 16.0)
+    chunk_size: int = 256
 
     @property
     def d_inner(self):
@@ -160,18 +150,14 @@ class Mamba2Block(nn.Module):
 
         # one fused projection to get [z | x | B | C | dt]
         self.in_proj = nn.Linear(cfg.d_model, 2 * d_inner + 2 * g * n + h, bias=False)
-        # causal convolution over [x | B | C]
+        # causal depthwise convolution over [x | B | C]
         self.conv1d = nn.Conv1d(self.conv_dim, self.conv_dim, cfg.d_conv,
                                 groups=self.conv_dim, padding=cfg.d_conv - 1, bias=True)
 
-        ## initializations will be removed when weights get loaded from H-Net checkpoint
-        # initialize dt_bias so that softplus(dt_bias) gives per-head dt values spread log-uniformly in [dt_min, dt_max] at initialization
-        dt = torch.exp(torch.rand(h) * (math.log(cfg.dt_max) - math.log(cfg.dt_min))
-                       + math.log(cfg.dt_min)).clamp(min=cfg.dt_init_floor)
-        self.dt_bias = nn.Parameter(dt + torch.log(-torch.expm1(-dt)))
-        # A = -exp(A_log), one scalar per head, A_log ~ log U(A_init_range)
-        self.A_log = nn.Parameter(torch.log(torch.empty(h).uniform_(*cfg.A_init_range)))
-        self.D = nn.Parameter(torch.ones(h))
+        # per-head SSM parameters, values come from the checkpoint
+        self.dt_bias = nn.Parameter(torch.empty(h))
+        self.A_log = nn.Parameter(torch.empty(h))              # A = -exp(A_log)
+        self.D = nn.Parameter(torch.empty(h))
 
         self.norm = RMSNormGated(d_inner)
         self.out_proj = nn.Linear(d_inner, cfg.d_model, bias=False)
@@ -190,6 +176,8 @@ class Mamba2Block(nn.Module):
         t = t.reshape(*t.shape[:-1], cfg.ngroups, cfg.d_state)
         return t.repeat_interleave(cfg.nheads // cfg.ngroups, dim=-2)
 
+    def _dt(self, dt):
+        return F.softplus(dt.float() + self.dt_bias.float())
 
     # prefill path (runs SSD)
     # u: (b, l, d_model)
@@ -199,24 +187,27 @@ class Mamba2Block(nn.Module):
         A = -torch.exp(self.A_log.float())                     # (h,)
 
         z, xBC, dt = self._split_proj(self.in_proj(u))
-        dt = F.softplus(dt + self.dt_bias)                     # (b, l, h)
+        dt = self._dt(dt)                                      # (b, l, h) fp32
 
         if cache is not None:
             # save last d_conv raw inputs to cache (left-pad with zeros if l < d_conv)
             xt = xBC.transpose(1, 2)                           # (b, conv_dim, l)
-            cache.conv_state.copy_(F.pad(xt, (cfg.d_conv - l, 0))[..., -cfg.d_conv:]
-                                   if l < cfg.d_conv else xt[..., -cfg.d_conv:])
+            cache.conv_state.copy_(F.pad(xt, (cfg.d_conv - l, 0)) if l < cfg.d_conv
+                                   else xt[..., -cfg.d_conv:])
 
-        # causal convolution and SiLU
-        xBC = F.silu(self.conv1d(xBC.transpose(1, 2))[..., :l].transpose(1, 2))
+        # causal convolution and SiLU (fp32 math, rounded to model dtype like the kernel)
+        w, bias = self.conv1d.weight.float(), self.conv1d.bias.float()
+        xBC = F.conv1d(xBC.transpose(1, 2).float(), w, bias,
+                       padding=cfg.d_conv - 1, groups=self.conv_dim)[..., :l]
+        xBC = F.silu(xBC).transpose(1, 2).to(u.dtype)
         x, B, C = self._split_xBC(xBC)
-        x = x.reshape(b, l, cfg.nheads, cfg.headdim)
-        B, C = self._expand_groups(B), self._expand_groups(C)
+        x = x.reshape(b, l, cfg.nheads, cfg.headdim).float()
+        B, C = self._expand_groups(B).float(), self._expand_groups(C).float()
 
         # SSD
         y, final_state = ssd_chunked(x * dt[..., None], A * dt, B, C, cfg.chunk_size)
-        y = y + x * self.D[:, None]
-        y = y.reshape(b, l, cfg.d_inner)
+        y = y + x * self.D.float()[:, None]
+        y = y.reshape(b, l, cfg.d_inner).to(u.dtype)
 
         if cache is not None:
             cache.ssm_state.copy_(final_state)
@@ -236,121 +227,19 @@ class Mamba2Block(nn.Module):
         # causal convolution using the contents of the cache
         cache.conv_state.copy_(torch.roll(cache.conv_state, shifts=-1, dims=-1))
         cache.conv_state[..., -1] = xBC
-        w = self.conv1d.weight.squeeze(1)                      # (conv_dim, d_conv)
-        xBC = F.silu((cache.conv_state * w).sum(-1) + self.conv1d.bias)
+        w = self.conv1d.weight.squeeze(1).float()              # (conv_dim, d_conv)
+        xBC = F.silu((cache.conv_state.float() * w).sum(-1) + self.conv1d.bias.float()).to(u.dtype)
 
         x, B, C = self._split_xBC(xBC)
-        x = x.reshape(-1, cfg.nheads, cfg.headdim)             # (b, h, p)
-        B, C = self._expand_groups(B), self._expand_groups(C)  # (b, h, n)
-        dt = F.softplus(dt + self.dt_bias)                     # (b, h)
+        x = x.reshape(-1, cfg.nheads, cfg.headdim).float()     # (b, h, p)
+        B, C = self._expand_groups(B).float(), self._expand_groups(C).float()  # (b, h, n)
+        dt = self._dt(dt)                                      # (b, h)
 
-        # run recurrence
         dA = torch.exp(dt * A)
-        cache.ssm_state.copy_(cache.ssm_state * dA[..., None, None]
-                              + (dt[..., None] * x)[..., None] * B[:, :, None, :])
-        y = torch.einsum("bhpn,bhn->bhp", cache.ssm_state, C) + x * self.D[:, None]
-        y = y.reshape(-1, cfg.d_inner)
+        state = (cache.ssm_state.float() * dA[..., None, None]
+                 + (dt[..., None] * x)[..., None] * B[:, :, None, :])
+        cache.ssm_state.copy_(state)
+        y = torch.einsum("bhpn,bhn->bhp", state, C) + x * self.D.float()[:, None]
+        y = y.reshape(-1, cfg.d_inner).to(u.dtype)
 
         return self.out_proj(self.norm(y, z)).unsqueeze(1)
-
-
-# ----------------------------------------------------------------------------
-# Language model
-# ----------------------------------------------------------------------------
-
-class ResidualBlock(nn.Module):
-    def __init__(self, cfg):
-        super().__init__()
-        self.norm = RMSNorm(cfg.d_model)
-        self.mixer = Mamba2Block(cfg)
-
-    def forward(self, x, cache=None):
-        return x + self.mixer(self.norm(x), cache)
-
-    def step(self, x, cache):
-        return x + self.mixer.step(self.norm(x), cache)
-
-
-class Mamba2LM(nn.Module):
-    def __init__(self, cfg: Mamba2Config):
-        super().__init__()
-        self.cfg = cfg
-        self.embedding = nn.Embedding(cfg.vocab_size, cfg.d_model)
-        self.layers = nn.ModuleList(ResidualBlock(cfg) for _ in range(cfg.n_layer))
-        self.norm_f = RMSNorm(cfg.d_model)
-        self.lm_head = nn.Linear(cfg.d_model, cfg.vocab_size, bias=False)
-        self.lm_head.weight = self.embedding.weight            # tied
-
-    def alloc_cache(self, batch, device=None, dtype=None):
-        return [InferenceCache.alloc(batch, self.cfg, device, dtype) for _ in self.layers]
-
-    def forward(self, input_ids, caches=None):
-        x = self.embedding(input_ids)
-        for i, layer in enumerate(self.layers):
-            x = layer(x, None if caches is None else caches[i])
-        return self.lm_head(self.norm_f(x))
-
-    def step(self, input_ids, caches):
-        """input_ids: (b, 1)"""
-        x = self.embedding(input_ids)
-        for layer, cache in zip(self.layers, caches):
-            x = layer.step(x, cache)
-        return self.lm_head(self.norm_f(x))
-
-    @torch.no_grad()
-    def generate(self, input_ids, max_new_tokens):
-        """Greedy decoding: parallel prefill, then constant-memory recurrent steps."""
-        p = next(self.parameters())
-        caches = self.alloc_cache(input_ids.shape[0], p.device, p.dtype)
-        logits = self(input_ids, caches)
-        tok = logits[:, -1:].argmax(-1)
-        out = [tok]
-        for _ in range(max_new_tokens - 1):
-            tok = self.step(tok, caches)[:, -1:].argmax(-1)
-            out.append(tok)
-        return torch.cat([input_ids, *out], dim=1)
-
-
-# ----------------------------------------------------------------------------
-# Checks
-# ----------------------------------------------------------------------------
-
-if __name__ == "__main__":
-    torch.manual_seed(0)
-    dt_ = torch.float64
-
-    # 1. Chunked SSD == sequential recurrence (incl. non-multiple length + initial state)
-    b, l, h, p, n = 2, 100, 4, 8, 16
-    X = torch.randn(b, l, h, p, dtype=dt_)
-    A = -torch.rand(b, l, h, dtype=dt_)
-    B = torch.randn(b, l, h, n, dtype=dt_)
-    C = torch.randn(b, l, h, n, dtype=dt_)
-    s0 = torch.randn(b, h, p, n, dtype=dt_)
-    for cs in (1, 16, 32, 128):
-        Yc, Sc = ssd_chunked(X, A, B, C, cs, s0)
-        Yn, Sn = ssd_naive(X, A, B, C, s0)
-        assert torch.allclose(Yc, Yn, atol=1e-8) and torch.allclose(Sc, Sn, atol=1e-8), cs
-    print("[ok] ssd_chunked matches sequential scan")
-
-    # 2. Prefill + recurrent steps == one full parallel forward
-    cfg = Mamba2Config(d_model=64, n_layer=2, vocab_size=100, d_state=16,
-                       headdim=16, ngroups=2, chunk_size=8)
-    model = Mamba2LM(cfg).to(dt_).eval()
-    ids = torch.randint(0, cfg.vocab_size, (2, 30))
-    with torch.no_grad():
-        full = model(ids)
-        for prefill_len in (1, 3, 17):
-            caches = model.alloc_cache(2, dtype=dt_)
-            outs = [model(ids[:, :prefill_len], caches)]
-            for t in range(prefill_len, ids.shape[1]):
-                outs.append(model.step(ids[:, t:t + 1], caches))
-            inc = torch.cat(outs, dim=1)
-            err = (inc - full).abs().max().item()
-            assert err < 1e-8, (prefill_len, err)
-    print("[ok] prefill + step() decode matches full forward")
-
-    # 3. Generation runs; cache size is independent of length
-    out = model.generate(ids[:, :5], max_new_tokens=10)
-    cache_numel = sum(c.conv_state.numel() + c.ssm_state.numel() for c in caches)
-    print(f"[ok] generate -> {tuple(out.shape)}, decode state = {cache_numel} elems (constant in seq len)")
-    print(f"     params: {sum(p.numel() for p in model.parameters()):,}")
