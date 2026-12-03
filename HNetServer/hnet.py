@@ -6,7 +6,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from mamba2 import InferenceCache, Mamba2Block, Mamba2Config, RMSNorm, ssd_chunked
-from transformer import CausalSelfAttention, SwiGLU
+from transformer import CausalSelfAttention, KVCache, SwiGLU
 
 BOS, EOS = 254, 255
 
@@ -38,15 +38,19 @@ class HNetConfig:
         assert enc[0] == dec[0] == "m" and main[0] == "T", c["arch_layout"]
         assert c["attn_cfg"]["window_size"][1] == -1, "main network uses global attention"
         assert not c.get("tie_embeddings", False)
-        s = c["ssm_cfg"]
+        s, a = c["ssm_cfg"], c["attn_cfg"]
+        # the official configs leave out headdim, ngroups and the rotary base, so fall back to the defaults the official code uses (mamba_ssm's Mamba2 and H-Net's CausalMHA)
+        base = a.get("rotary_emb_base", 10000.0)
         return HNetConfig(
             vocab_size=c["vocab_size"], d_model=tuple(c["d_model"]),
             n_encoder=int(enc[1:]), n_main=int(main[1:]), n_decoder=int(dec[1:]),
             d_intermediate=c["d_intermediate"][1],
-            num_heads=c["attn_cfg"]["num_heads"][1],
-            rotary_dim=c["attn_cfg"]["rotary_emb_dim"][1],
+            num_heads=a["num_heads"][1],
+            rotary_dim=a["rotary_emb_dim"][1],
+            rotary_base=float(base[1] if isinstance(base, list) else base),
             ssm=Mamba2Config(d_model=c["d_model"][0], d_state=s["d_state"], d_conv=s["d_conv"],
-                             expand=s["expand"], chunk_size=s["chunk_size"]))
+                             expand=s["expand"], headdim=s.get("headdim", 64),
+                             ngroups=s.get("ngroups", 1), chunk_size=s["chunk_size"]))
 
 
 # wrapper for one layer of the MambaStack or TransformerStack
@@ -104,27 +108,36 @@ class TransformerStack(nn.Module):
             for _ in range(cfg.n_main))
         self.rmsnorm = RMSNorm(d)
 
+    # one KVCache for all layers, (n_layers, batch, max_len, h, d), so a sequence's whole cache can be copied in one op
     def alloc_cache(self, batch, max_len, device, dtype):
-        return [l.mixer.alloc_cache(batch, max_len, device, dtype) for l in self.layers]
+        attn = self.layers[0].mixer
+        shape = (len(self.layers), batch, max_len, attn.h, attn.d)
+        return KVCache(torch.zeros(shape, device=device, dtype=dtype),
+                       torch.zeros(shape, device=device, dtype=dtype))
 
-    def forward(self, x, caches=None):
+    def forward(self, x, cache: KVCache | None = None):
         r = x.float()
         for i, layer in enumerate(self.layers):
-            c = None if caches is None else caches[i]
+            c = None if cache is None else KVCache(cache.k[i], cache.v[i])
             r = layer(r, x.dtype, lambda h: layer.mixer(h, c))
         return self.rmsnorm(r, x.dtype)
 
     # batched decode over sequences with different cache lengths. x: (b, 1, d),
-    # caches: one per-layer KVCache list per sequence, pos: one int per sequence
-    def step_ragged(self, x, caches, pos):
+    # cache: KVCache (n_layers, b, L, h, d) with every row right-padded
+    # pos: one int per row
+    def step_ragged(self, x, cache: KVCache, pos: list[int]):
+        # the position tensor and mask are the same for every layer, so build them once per step
+        pos_t = torch.tensor(pos, device=x.device)
+        L = cache.k.shape[2]
+        mask = (torch.arange(L, device=x.device)[None, :] <= pos_t[:, None])[:, None, None, :]  # (b, 1, 1, L)
         r = x.float()
         for i, layer in enumerate(self.layers):
-            layer_caches = [c[i] for c in caches]
-            r = layer(r, x.dtype, lambda h: layer.mixer.step_ragged(h, layer_caches, pos))
+            c = KVCache(cache.k[i], cache.v[i])
+            r = layer(r, x.dtype, lambda h: layer.mixer.step_ragged(h, c, pos_t, mask))
         return self.rmsnorm(r, x.dtype)
 
 
-# encoder output and decoder input have dimension 1024 but transformer input / output is 1024, so we need to pad and slice back
+# encoder output and decoder input have dimension 1024 but transformer input / output is 1536, so we need to pad and slice back
 class MainNetwork(nn.Module):
     def __init__(self, cfg: HNetConfig):
         super().__init__()
@@ -138,8 +151,8 @@ class MainNetwork(nn.Module):
     def forward(self, x, caches=None):
         return self.main_network(self._pad(x), caches)[..., :x.shape[-1]]
 
-    def step_ragged(self, x, caches, pos):
-        return self.main_network.step_ragged(self._pad(x), caches, pos)[..., :x.shape[-1]]
+    def step_ragged(self, x, cache, pos):
+        return self.main_network.step_ragged(self._pad(x), cache, pos)[..., :x.shape[-1]]
 
 
 # calculates p_t based on encoder output and determines if t is boundary byte if p_t > 0.5
@@ -184,7 +197,7 @@ def dechunk_ema(z, p):
 class HNetCache:
     encoder: list                     # Mamba InferenceCache per layer
     decoder: list
-    main: list                        # KVCache per Transformer layer
+    main: KVCache                     # all Transformer layers' KV cache: (n_layers, b, max_len, h, d)
     main_len: int = 0                 # number of chunks the main network has seen
     last_h: torch.Tensor | None = None       # routing: encoder output of the previous byte
     last_value: torch.Tensor | None = None   # dechunk: current EMA value (b, d)
@@ -248,10 +261,12 @@ class HNetBackbone(nn.Module):
         is_boundary = boundary.tolist()
         rows = [i for i, bnd in enumerate(is_boundary) if bnd]
 
-        # main network runs only on boudnary rows
+        # main network runs only on boundary rows
         if rows:
-            z = self.main_network.step_ragged(h[rows], [caches[i].main for i in rows],
-                                              [caches[i].main_len for i in rows])[:, 0]
+            seqs, pos = [caches[i].main for i in rows], [caches[i].main_len for i in rows]
+            kv = _stack_kv(seqs, pos)
+            z = self.main_network.step_ragged(h[rows], kv, pos)[:, 0]
+            _unstack_kv(kv, seqs, pos)
             p_b = p[rows].float().clamp(1e-4, 1 - 1e-4)[:, None]
             last_value[rows] = (p_b * z.float() + (1 - p_b) * last_value[rows].float()).to(h.dtype)
 
@@ -278,6 +293,27 @@ def _unstack_mamba(batched, seqs):
     for i, s in enumerate(seqs):
         for c, b in zip(s, batched):
             c.conv_state, c.ssm_state = b.conv_state[i:i + 1], b.ssm_state[i:i + 1]
+
+
+# before main network runs, batch each requests own KV cache into a single one
+def _stack_kv(seqs: list[KVCache], pos: list[int]):
+    L = max(pos) + 1
+    if len(seqs) == 1:
+        return KVCache(seqs[0].k[:, :, :L], seqs[0].v[:, :, :L])
+    n_layers, _, _, h, d = seqs[0].k.shape
+    K = seqs[0].k.new_zeros(n_layers, len(seqs), L, h, d)
+    V = torch.zeros_like(K)
+    for i, (s, p) in enumerate(zip(seqs, pos)):
+        K[:, i, :p], V[:, i, :p] = s.k[:, 0, :p], s.v[:, 0, :p]
+    return KVCache(K, V)
+
+
+# after the main network, copy each sequence's new key/value back into its own cache
+def _unstack_kv(batched: KVCache, seqs: list[KVCache], pos: list[int]):
+    if len(seqs) == 1:
+        return  # _stack_kv returned a view, so the step already wrote into the sequence's cache
+    for i, (s, p) in enumerate(zip(seqs, pos)):
+        s.k[:, 0, p], s.v[:, 0, p] = batched.k[:, i, p], batched.v[:, i, p]
 
 
 class HNetLM(nn.Module):

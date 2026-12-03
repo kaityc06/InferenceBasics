@@ -7,8 +7,9 @@ import torch.nn.functional as F
 
 @dataclass
 class KVCache:
-    k: torch.Tensor   # (b, max_len, h, d), rope already applied
-    v: torch.Tensor   # (b, max_len, h, d)
+    # each has dim (n_layers, b, max_len, h, d) or (b, max_len, h, d) for a single layer
+    k: torch.Tensor   # rope already applied
+    v: torch.Tensor
 
 
 class CausalSelfAttention(nn.Module):
@@ -18,11 +19,6 @@ class CausalSelfAttention(nn.Module):
         self.rotary_dim, self.rotary_base = rotary_dim, rotary_base
         self.Wqkv = nn.Linear(d_model, 3 * d_model, bias=False)
         self.out_proj = nn.Linear(d_model, d_model, bias=False)
-
-    def alloc_cache(self, batch, max_len, device, dtype):
-        shape = (batch, max_len, self.h, self.d)
-        return KVCache(torch.zeros(shape, device=device, dtype=dtype),
-                       torch.zeros(shape, device=device, dtype=dtype))
 
     # positional encoding applied to q and k (not v)
     # pos: int (every row starts at the same position) or LongTensor (b,) (one start position per row)
@@ -58,28 +54,23 @@ class CausalSelfAttention(nn.Module):
         out = out.transpose(1, 2).reshape(b, s, -1).to(x.dtype)
         return self.out_proj(out)
 
-    # batched decode where every row has its own KV cache and position
+    # batched decode over sequences at different positions
     # x: (b, 1, d_model)
-    # caches: one KVCache per row (each batch 1),
-    # pos: one int per row = how many tokens that row's cache already holds.
-    def step_ragged(self, x, caches: list[KVCache], pos: list[int]):
+    # cache: KVCache (b, L, h, d), rows are right-padded
+    # pos: LongTensor (b,) = how many tokens each row's cache already holds (where the new token goes)
+    # mask: (b, 1, 1, L) bool, True = real key
+    def step_ragged(self, x, cache: KVCache, pos, mask):
         b = x.shape[0]
-        assert x.shape[1] == 1 and len(caches) == len(pos) == b
+        assert x.shape[1] == 1
         q, k, v = self.Wqkv(x).view(b, 1, 3, self.h, self.d).unbind(2)
-        pos_t = torch.tensor(pos, device=x.device)
-        q, k = self._rope(q, pos_t), self._rope(k, pos_t)
+        q, k = self._rope(q, pos), self._rope(k, pos)
 
-        # write each row's new k and v into its own cache, then gather the caches right-padded to the longest row
-        L = max(pos) + 1
-        K = k.new_zeros(b, L, self.h, self.d)
-        V = v.new_zeros(b, L, self.h, self.d)
-        for i, (c, p) in enumerate(zip(caches, pos)):
-            c.k[0, p], c.v[0, p] = k[i, 0], v[i, 0]
-            K[i, :p + 1], V[i, :p + 1] = c.k[0, :p + 1], c.v[0, :p + 1]
-        mask = torch.arange(L, device=x.device)[None, :] <= pos_t[:, None]  # (b, L), True = real key
+        # write every row's new k and v at its own position in one scatter
+        rows = torch.arange(b, device=x.device)
+        cache.k[rows, pos], cache.v[rows, pos] = k[:, 0], v[:, 0]
 
-        q, K, V = (t.transpose(1, 2).float() for t in (q, K, V))  # (b, h, ·, d)
-        out = F.scaled_dot_product_attention(q, K, V, attn_mask=mask[:, None, None, :])
+        q, K, V = (t.transpose(1, 2).float() for t in (q, cache.k, cache.v))  # (b, h, ·, d)
+        out = F.scaled_dot_product_attention(q, K, V, attn_mask=mask)
         out = out.transpose(1, 2).reshape(b, 1, -1).to(x.dtype)
         return self.out_proj(out)
 

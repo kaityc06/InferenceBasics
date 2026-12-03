@@ -93,10 +93,10 @@ class HNetEngine:
             ids = torch.tensor([s.prompt_ids], dtype=torch.long, device=self.device)
             s.cache = self.model.alloc_cache(1, len(s.prompt_ids) + s.max_new_tokens) # allocate enough for the main network's KV cache to fit the whole prompt
             logits.append(self.model(ids, s.cache)[:, -1])
-            # after running the forward pass, trim the KV cache to get rid of unnecessarily allocated memory
+            # after running the forward pass, trim the KV cache (n_layers, 1, max_len, h, d) to get rid of unnecessarily allocated memory
             n = s.cache.main_len + s.max_new_tokens
-            for kv in s.cache.main:
-                kv.k, kv.v = kv.k[:, :n].clone(), kv.v[:, :n].clone()
+            kv = s.cache.main
+            kv.k, kv.v = kv.k[:, :, :n].clone(), kv.v[:, :, :n].clone()
         return self._record(batch, sample(torch.cat(logits).float(), self.temperature, self.top_k))
 
     @torch.inference_mode()
