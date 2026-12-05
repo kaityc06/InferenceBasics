@@ -12,9 +12,7 @@ once. Per request it records:
   ITL   inter-byte latency   = gap between consecutive streamed bytes (what a streaming user sees)
   E2E   end-to-end latency   = "done" message - send time
 Sampling is whatever the server is configured with (config.py), so output lengths vary when EOS is sampled.
-
-With static batching and MAX_WAIT = None, the server only runs full batches of BATCH_SIZE, so a request count that isn't
-a multiple of BATCH_SIZE leaves the last requests waiting forever; those are reported as timeouts after --timeout.
+Requests that get no "done" within --timeout are reported as timeouts.
 """
 import argparse
 import asyncio
@@ -124,16 +122,11 @@ async def main():
     p.add_argument("--prompt-bytes", type=int, nargs="+", default=[64],
                    help="prompt lengths; each request picks one at random (seeded)")
     p.add_argument("--arrival", choices=["poisson", "uniform"], default="poisson")
-    p.add_argument("--warmup", type=int, default=config.BATCH_SIZE,
-                   help="untimed requests sent at once before measuring (default: one full batch)")
+    p.add_argument("--warmup", type=int, default=4, help="untimed requests sent at once before measuring")
     p.add_argument("--timeout", type=float, default=120.0, help="seconds before a request counts as timed out")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--json", help="write per-request records and summaries to this file")
     args = p.parse_args()
-
-    if config.MAX_WAIT is None and args.num_requests % config.BATCH_SIZE:
-        print(f"[bench] warning: config.MAX_WAIT is None and --num-requests {args.num_requests} isn't a multiple of "
-              f"BATCH_SIZE {config.BATCH_SIZE}; with static batching the leftover requests will time out")
 
     rng = random.Random(args.seed)
     prompts = [make_prompt(rng.choice(args.prompt_bytes), i) for i in range(args.num_requests)]
@@ -173,7 +166,7 @@ async def main():
 
     if args.json:
         saved_args = {**vars(args), "rates": [fmt_rate(r) for r in args.rates]}  # JSON has no inf
-        json.dump(dict(url=args.url, args=saved_args, batch_size=config.BATCH_SIZE, max_wait=config.MAX_WAIT,
+        json.dump(dict(url=args.url, args=saved_args,
                        results=[{**r, "rate": fmt_rate(r["rate"])} for r in results]),
                   open(args.json, "w"), indent=1)
 
