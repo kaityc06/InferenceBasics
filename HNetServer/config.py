@@ -9,11 +9,11 @@ MODEL_CONFIG = None  # path to the official H-Net config JSON (1-stage only); No
 DTYPE = "bfloat16"   # weights/activations dtype (Mamba's D and the residual projection always stay fp32)
 DEVICE = None        # None = auto-pick cuda > mps > cpu; or set "cuda", "mps", "cpu"
 
-# batching (continuous: requests join the running batch as soon as there's room and leave as soon as they finish)
+# batching
 MAX_BATCH_SIZE = 8           # most requests decoded together; more wait in a queue
-PREFILL_BUDGET_BYTES = 2048  # most prompt bytes prefilled per iteration (one prompt is always admitted, however long); bounds how long new arrivals pause decoding
+PREFILL_CHUNK_BYTES = 512    # most prompt bytes prefilled per iteration (chunked prefill: longer prompts are split across iterations); bounds how long new arrivals pause decoding. Keep it a multiple of the Mamba SSD chunk size (256), which every slice is padded up to
 
-# generation (temperature and top-k apply to the whole batch); H-Net tokens are UTF-8 bytes
+# generation
 MAX_PROMPT_BYTES = 4096  # longer prompts keep only their last MAX_PROMPT_BYTES bytes
 MAX_NEW_TOKENS = 128     # bytes generated for every request (clients can't change this)
 TEMPERATURE = 1.0        # 0 = greedy

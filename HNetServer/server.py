@@ -70,9 +70,9 @@ def main():
                         max_prompt_bytes=config.MAX_PROMPT_BYTES,
                         temperature=config.TEMPERATURE, top_k=config.TOP_K)
     print(f"[server] model={config.MODEL} dtype={config.DTYPE} device={device} "
-          f"max_batch_size={config.MAX_BATCH_SIZE} prefill_budget_bytes={config.PREFILL_BUDGET_BYTES}")
+          f"max_batch_size={config.MAX_BATCH_SIZE} prefill_chunk_bytes={config.PREFILL_CHUNK_BYTES}")
 
-    scheduler = Scheduler(engine, config.MAX_BATCH_SIZE, config.MAX_NEW_TOKENS, config.PREFILL_BUDGET_BYTES)
+    scheduler = Scheduler(engine, config.MAX_BATCH_SIZE, config.MAX_NEW_TOKENS, config.PREFILL_CHUNK_BYTES)
     thread = threading.Thread(target=scheduler.run, daemon=True, name="scheduler")
 
     app = web.Application()
