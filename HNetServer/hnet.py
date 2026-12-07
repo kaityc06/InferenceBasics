@@ -115,11 +115,12 @@ class TransformerStack(nn.Module):
         return KVCache(torch.zeros(shape, device=device, dtype=dtype),
                        torch.zeros(shape, device=device, dtype=dtype))
 
-    def forward(self, x, cache: KVCache | None = None):
+    # pos is number of tokens already in the cache 
+    def forward(self, x, cache: KVCache | None = None, pos: int = 0):
         r = x.float()
         for i, layer in enumerate(self.layers):
             c = None if cache is None else KVCache(cache.k[i], cache.v[i])
-            r = layer(r, x.dtype, lambda h: layer.mixer(h, c))
+            r = layer(r, x.dtype, lambda h: layer.mixer(h, c, pos))
         return self.rmsnorm(r, x.dtype)
 
     # batched decode over sequences with different cache lengths. x: (b, 1, d),
@@ -148,8 +149,8 @@ class MainNetwork(nn.Module):
     def _pad(self, x):
         return torch.cat([x, self.pad_dimension.expand(*x.shape[:-1], -1)], dim=-1)
 
-    def forward(self, x, caches=None):
-        return self.main_network(self._pad(x), caches)[..., :x.shape[-1]]
+    def forward(self, x, caches=None, pos=0):
+        return self.main_network(self._pad(x), caches, pos)[..., :x.shape[-1]]
 
     def step_ragged(self, x, cache, pos):
         return self.main_network.step_ragged(self._pad(x), cache, pos)[..., :x.shape[-1]]
@@ -170,9 +171,13 @@ class RoutingModule(nn.Module):
         return torch.clamp((1 - cos) / 2, min=0.0, max=1.0)
 
     # h = encoder output: (b, l, d)
+    # prev_h = encoder output of the last byte of the previous prefill slice (b, d)
+    # if there is no prev_h, h starts the sequence (h[:, 0] is BOS), so set its p to 1 so that it always starts the first chunk
     # returns p: (b,l) and boundary: (b, l) bool
-    def forward(self, h):
-        p = F.pad(self._prob(h[:, :-1], h[:, 1:], "bld,bld->bl"), (1, 0), value=1.0)
+    def forward(self, h, prev_h=None):
+        p = self._prob(h[:, :-1], h[:, 1:], "bld,bld->bl")
+        first = p.new_ones(h.shape[0], 1) if prev_h is None else self._prob(prev_h, h[:, 0], "bd,bd->b")[:, None]
+        p = torch.cat([first, p], dim=1)
         return p, p > 0.5
 
     # h, prev_h: (b, d)
@@ -182,14 +187,16 @@ class RoutingModule(nn.Module):
 
 
 # z = main-network outputs: (b, m, d), p = boundary probabilities: (b, m)
+# initial = the EMA value at the end of the previous prefill slice (b, d), or None to start from zero
 # smooths z using EMA
-def dechunk_ema(z, p):
-    # to calculate EMA, we can use the same SSD scan as Mamba-2, with decay A_j = log(1 - p_j), input X_j = p_j z_j and B = C = 1.
+def dechunk_ema(z, p, initial=None):
+    # to calculate EMA, we can use the same SSD scan as Mamba-2, with decay A_j = log(1 - p_j), input X_j = p_j z_j and B = C = 1
     b, m, d = z.shape
     X = (p[..., None] * z.float())[:, :, None, :]              # (b, m, 1, d)
     A = torch.log1p(-p)[..., None]                             # (b, m, 1)
     ones = torch.ones(b, m, 1, 1, device=z.device)
-    y, _ = ssd_chunked(X, A, ones, ones, chunk_size=256)
+    init = None if initial is None else initial.float()[:, None, :, None]  # (b, h=1, p=d, n=1)
+    y, _ = ssd_chunked(X, A, ones, ones, chunk_size=256, initial_state=init)
     return y[:, :, 0]                                          # (b, m, d) fp32
 
 
@@ -219,26 +226,36 @@ class HNetBackbone(nn.Module):
     # x: (1, l, d)
     def forward(self, x, cache: HNetCache | None = None):
         assert x.shape[0] == 1, "chunk lengths differ per sequence; batch size 1 only"
+        prev_h = None if cache is None else cache.last_h           # encoder output of the byte before this prefill slice
+        prev_ema = None if cache is None else cache.last_value     # EMA value of the byte before this prefill slice
+        main_network_pos = 0 if cache is None else cache.main_len  # number of chunks the main network has already seen
 
         # encoder
         h = self.encoder(x, None if cache is None else cache.encoder)
 
         # route + chunk
-        p, boundary = self.routing_module(h)
+        p, boundary = self.routing_module(h, prev_h)
         chunks = h[boundary][None]                             # (1, m, d)
+        m = chunks.shape[1]
 
-        # main network over chunks
-        z = self.main_network(chunks, None if cache is None else cache.main)
+        # main network over chunks, then EMA on its outputs
+        if m:
+            z = self.main_network(chunks, None if cache is None else cache.main, main_network_pos)
+            p_c = p[boundary].float().clamp(1e-4, 1 - 1e-4)[None]
+            ema = dechunk_ema(z, p_c, prev_ema)                # (1, m, d) fp32
+        else:
+            ema = h.new_zeros(1, 0, h.shape[-1], dtype=torch.float32)
 
-        # EMA on the main network outpus and decompress the chunks into byte-granularity
-        p_c = p[boundary].float().clamp(1e-4, 1 - 1e-4)[None]
-        ema = dechunk_ema(z, p_c)
-        idx = boundary.long().cumsum(-1) - 1                   # chunk index of each byte
-        out = ema[:, idx[0]].to(h.dtype)
+        # decompress the chunks into byte-granularity by copying each chunk's EMA value to the bytes that belong to that chunk
+        # bytes before the current prefill slice's first boundary byte belong to the previous slice's last chunk, so they should be assigned prev_ema
+        # build lookup table [prev_ema, ema] and index into it
+        prev = ema.new_zeros(1, 1, h.shape[-1]) if prev_ema is None else prev_ema.float()[:, None]
+        idx = boundary.long().cumsum(-1)
+        out = torch.cat([prev, ema], dim=1)[:, idx[0]].to(h.dtype)
 
         # update cache
         if cache is not None:
-            cache.main_len = chunks.shape[1]
+            cache.main_len += m
             cache.last_h = h[:, -1].clone()
             cache.last_value = out[:, -1].clone()
 

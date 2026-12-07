@@ -37,20 +37,32 @@ class CausalSelfAttention(nn.Module):
 
     # x: (b, s, d_model)
     # assumes that all sequences in the batch are the same length (does not add padding, all rows share one KV cache), since in practice this is only run for batchs size 1
-    def forward(self, x, cache: KVCache | None = None):
-        # prefill: positions start at 0 and the cache (if given) starts empty
+    # pos: position of the first new token (= number of tokens already in the cache), > 0 only when continuing a chunked prefill
+    def forward(self, x, cache: KVCache | None = None, pos: int = 0):
+        assert pos == 0 or cache is not None, "continuing a prefill needs the cache"
         b, s, _ = x.shape
         q, k, v = self.Wqkv(x).view(b, s, 3, self.h, self.d).unbind(2)
-        # positional encoding applied with pos = 0
-        q, k = self._rope(q, 0), self._rope(k, 0)
+        q, k = self._rope(q, pos), self._rope(k, pos)
 
-        # save k and v so decoding can attend over them
         if cache is not None:
-            cache.k[:, :s], cache.v[:, :s] = k, v
+            # cache k and v so later slices and decoding can attend over them
+            cache.k[:, pos:pos + s], cache.v[:, pos:pos + s] = k, v
+            
+            # if earlier prefill slices have already run, attend over the full cached k and v (their chunks plus these; a view, not a copy)
+            if pos:
+                k, v = cache.k[:, :pos + s], cache.v[:, :pos + s]
 
         # perform attention
         q, k, v = (t.transpose(1, 2).float() for t in (q, k, v))  # (b, ·, h, d) -> (b, h, ·, d)
-        out = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+        if pos == 0:
+            out = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+        else:
+            # (s, pos + s)
+            # left (s, pos) is all True so that every new query sees all earlier keys
+            # right (s, s) is lower triangular, so queries can only see earlier keys (standard causal attention)
+            mask = (torch.arange(pos + s, device=x.device)[None, :]
+                    <= pos + torch.arange(s, device=x.device)[:, None])
+            out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
         out = out.transpose(1, 2).reshape(b, s, -1).to(x.dtype)
         return self.out_proj(out)
 

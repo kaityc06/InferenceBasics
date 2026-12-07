@@ -1,9 +1,9 @@
 """
 Load-test a running server.py over HTTP: send requests at a set arrival rate and measure latency from the client's side.
 
-  python3 server.py                                        # in one terminal
-  python3 bench_server.py                                  # default rates, in another
-  python3 bench_server.py --rates 1 2 inf --num-requests 32 --prompt-bytes 64 1024 --json run.json
+  python3 server.py              # in one terminal, from HNetServer/
+  python3 bench/bench_server.py  # default rates, in another
+  python3 bench/bench_server.py --rates 1 2 inf --num-requests 32 --prompt-bytes 64 1024 --json run.json
 
 For each rate, --num-requests requests are sent open-loop (send times are fixed in advance and don't wait for earlier
 responses), with Poisson arrivals by default or evenly spaced with --arrival uniform. A rate of inf sends them all at
@@ -20,7 +20,11 @@ import json
 import math
 import random
 import statistics
+import sys
 import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # import the server modules (engine, config, ...) from HNetServer/
 
 import aiohttp
 

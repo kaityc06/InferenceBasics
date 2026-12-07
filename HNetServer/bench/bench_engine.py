@@ -1,10 +1,10 @@
 """
 Benchmark HNetEngine prefill and decode over a grid of batch sizes and prompt lengths (no server/HTTP).
 
-  python3 bench_engine.py                                     # default grid on the auto-picked device
-  python3 bench_engine.py --batch-sizes 1 4 --prompt-bytes 256 --repeats 5
-  python3 bench_engine.py --save-ids before.json              # record greedy outputs...
-  python3 bench_engine.py --compare before.json               # ...and check a refactor produces the same bytes
+  python3 bench/bench_engine.py                         # default grid on the auto-picked device
+  python3 bench/bench_engine.py --batch-sizes 1 4 --prompt-bytes 256 --repeats 5
+  python3 bench/bench_engine.py --save-ids before.json  # record greedy outputs...
+  python3 bench/bench_engine.py --compare before.json   # ...and check a refactor produces the same bytes
 
 Decoding is greedy with EOS banned, so every run generates exactly --new-tokens bytes per request and repeats are
 comparable. Each config is run --warmup times untimed, then --repeats times; the table shows the median over repeats.
@@ -12,7 +12,11 @@ comparable. Each config is run --warmup times untimed, then --repeats times; the
 import argparse
 import json
 import statistics
+import sys
 import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # import the server modules (engine, config, ...) from HNetServer/
 
 import torch
 
@@ -45,7 +49,7 @@ def memory_mb(device):
 
 
 def ban_eos():
-    # engine.prefill/step look up engine.sample at call time, so this swaps in a sampler that can't pick EOS
+    # engine.prefill_slice/step look up engine.sample at call time, so this swaps in a sampler that can't pick EOS
     orig = engine_mod.sample
 
     def sample_no_eos(logits, temperature=1.0, top_k=None):
@@ -77,7 +81,8 @@ def run_once(eng, prompts, new_tokens, sync, counter, device):
 
     sync()
     t0 = time.perf_counter()
-    eng.prefill(states)
+    for s in states:
+        eng.prefill_slice(s, s.prompt_remaining)  # whole prompt as one slice
     sync()
     prefill_s = time.perf_counter() - t0
     peak_mb = memory_mb(device)

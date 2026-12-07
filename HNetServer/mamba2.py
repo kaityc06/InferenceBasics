@@ -182,23 +182,28 @@ class Mamba2Block(nn.Module):
         z, xBC, dt = self._split_proj(self.in_proj(u))
         dt = self._dt(dt)                                      # (b, l, h) fp32
 
+        # prepare xBC for convolution by transposing (so that F.conv1d works along the right dim) and padding
+        # with a cache, the left context is the cached raw inputs from earlier prefill slices / decode steps (a fresh cache
+        # is all zeros, which is the same as zero padding); without a cache, pad with 0s
+        xt = xBC.transpose(1, 2)                               # (b, conv_dim, l)
         if cache is not None:
-            # save last d_conv raw inputs to cache (left-pad with zeros if l < d_conv)
-            xt = xBC.transpose(1, 2)                           # (b, conv_dim, l)
-            cache.conv_state.copy_(F.pad(xt, (cfg.d_conv - l, 0)) if l < cfg.d_conv
-                                   else xt[..., -cfg.d_conv:])
+            xt = torch.cat([cache.conv_state, xt], dim=-1)     # (b, conv_dim, d_conv + l)
+            cache.conv_state.copy_(xt[..., -cfg.d_conv:])      # save last d_conv raw inputs for the next slice / decode
+            xt = xt[..., 1:]
+        else:
+            xt = F.pad(xt, (cfg.d_conv - 1, 0))
 
         # causal convolution and SiLU (fp32 math, rounded to model dtype like the kernel)
         w, bias = self.conv1d.weight.float(), self.conv1d.bias.float()
-        xBC = F.conv1d(xBC.transpose(1, 2).float(), w, bias,
-                       padding=cfg.d_conv - 1, groups=self.conv_dim)[..., :l]
+        xBC = F.conv1d(xt.float(), w, bias, groups=self.conv_dim)  # (b, conv_dim, l)
         xBC = F.silu(xBC).transpose(1, 2).to(u.dtype)
         x, B, C = self._split_xBC(xBC)
         x = x.reshape(b, l, cfg.nheads, cfg.headdim).float()
         B, C = self._expand_groups(B).float(), self._expand_groups(C).float()
 
-        # SSD
-        y, final_state = ssd_chunked(x * dt[..., None], A * dt, B, C, cfg.chunk_size)
+        # SSD, starting from the cached state
+        init = None if cache is None else cache.ssm_state.float()
+        y, final_state = ssd_chunked(x * dt[..., None], A * dt, B, C, cfg.chunk_size, initial_state=init)
         y = y + x * self.D.float()[:, None]
         y = y.reshape(b, l, cfg.d_inner).to(u.dtype)
 
