@@ -11,7 +11,7 @@ X: (b, l, h, p)  already multiplied by dt
 A: (b, l, h)     = dt * A (still need to apply exp)
 B: (b, l, h, n)
 C: (b, l, h, n)
-initial_state: (b, h, p, n) or None
+initial_state: (b, h, p, n) or None  used for decode rows or for prefill slices after the first one
 returns Y: (b, l, h, p), final_state: (b, h, p, n)
 """
 
@@ -74,6 +74,124 @@ def segsum(x: torch.Tensor) -> torch.Tensor:
     out = torch.cumsum(x, dim=-2)
     causal = torch.tril(torch.ones(T, T, dtype=torch.bool, device=x.device), 0)
     return out.masked_fill(~causal, -torch.inf)
+
+
+## packed SSD using chunks
+"""
+X: (T, h, p), already multiplied by dt, all N sequences are packed along the T axis
+A: (T, h), = dt * A (still need to apply exp)
+B: (T, h, n)
+C: (T, h, n)
+cu_seqlens: (N+1,), the index in X that each sequence starts / ends at
+initial_states: (N, h, p, n) or None, used for decode rows or for prefill slices after the first one
+chunk_size: compute ssd in chunk_size blocks and then combine
+returns Y: (T, h, p), final_states: (N, h, p, n)
+"""
+def ssd_packed(X, A, B, C, cu_seqlens, chunk_size=256, initial_states=None):
+    T, h, p = X.shape
+    n = B.shape[-1]
+    N = cu_seqlens.numel() - 1
+    dev, dt = X.device, X.dtype
+    assert N >= 1 and T >= 1
+    cu_seqlens = cu_seqlens.to(device=dev, dtype=torch.long)
+    starts, ends = cu_seqlens[:-1], cu_seqlens[1:] - 1 # first and last token of each sequence
+    seq_idx = torch.repeat_interleave(torch.arange(N, device=dev), cu_seqlens.diff())  # (T,), which sequence each token belongs tp
+
+    q = min(chunk_size, 1 << (T - 1).bit_length()) # if T is small, we set the chunk size to T rounded up to the nearest power of 2
+    pad = (-T) % q
+    if pad:
+        # right pad X, A, B, C with 0s
+        X = F.pad(X, (0, 0, 0, 0, 0, pad))
+        A = F.pad(A, (0, 0, 0, pad))
+        B = F.pad(B, (0, 0, 0, 0, 0, pad))
+        C = F.pad(C, (0, 0, 0, 0, 0, pad))
+        seq_idx = torch.cat([seq_idx, seq_idx.new_full((pad,), N)])
+    Tp = T + pad # new length with padding
+    c = Tp // q # number of chunks
+    all_starts = torch.cat([starts, starts.new_tensor([T])]) # (N+1,), start position of each sequence, including the padding "sequence" at the end
+
+    # reshape X, A, B, C, seq_idx from T to (c, q)
+    Xc, Bc, Cc = X.reshape(c, q, h, p), B.reshape(c, q, h, n), C.reshape(c, q, h, n)
+    sid = seq_idx.reshape(c, q)
+    Ac = A.reshape(c, q, h).permute(2, 0, 1) # (h, c, q)
+
+    A_cs = torch.cumsum(Ac, dim=-1) # (h, c, q), perform cumulative sum within each chunk
+    A_cs_ex = A_cs - Ac # compute exclusive cum sum (aka don't include currenet token in the sum)
+    A_flat, A_flat_ex = A_cs.reshape(h, Tp), A_cs_ex.reshape(h, Tp) # reshape A_cs and A_cs_ex back into (h, Tp)
+
+    has_init = initial_states is not None
+    if has_init:
+        h0 = torch.cat([initial_states.to(dt), initial_states.new_zeros(1, h, p, n).to(dt)])  # (N+1, h, p, n), stack row of 0s on initial_states to denote padding
+
+    # 1. calculate intra-chunk outputs using Y = (L ∘ C B^T) X
+    same = sid[:, :, None] == sid[:, None, :] # (c, q, q), mask so that within each chunk, each token only attends to tokens with the same sequence id
+    L = torch.exp(segsum(Ac).masked_fill(~same, -torch.inf)) # (h, c, q, q), apply segsum and same mask on top
+    Y = torch.einsum("clhn,cshn,hcls,cshp->clhp", Cc, Bc, L, Xc)
+
+    # 2. calculate intra-chunk end state, only accounts for the final sequence in the chunk
+    seq_end = sid[:, -1] # (c,), the sequence id of the last token in each chunk
+    in_end = sid == seq_end[:, None] # (c, q), mask so that within each chunk, we only see tokens that match the sequence id from seq_end
+
+    decay_states = torch.exp(A_cs[..., -1:] - A_cs).masked_fill(~in_end, 0)  # (h, c, q)
+    u = torch.einsum("cqhn,hcq,cqhp->chpn", Bc, decay_states, Xc) # (c, h, p, n), chunk end states
+    
+    prev_end = torch.cat([seq_end.new_tensor([-1]), seq_end[:-1]])         # (c,), the sequence active at the end of the previous chunk
+    cont = seq_end == prev_end                                             # (c,), indicates whether or not seq_end[c] spans the whole chunk
+    
+    if has_init:
+        # if seq_end[c] started inside chunk c, we have to inject its initial state into the chunk end state 
+        a = (all_starts[seq_end] - torch.arange(c, device=dev) * q).clamp(min=0)  # (c,), local index of the first token of seq_end[c] (negative value if the sequence started in a previous chunk)
+        expo = A_cs[..., -1] - A_cs_ex.gather(-1, a.expand(h, c)[..., None])[..., 0]  # (h, c), the decay from just before the first token of seq_end[c] to the last token in the chunk
+        inj = torch.exp(expo.masked_fill(cont, -torch.inf))  # zero out the decay for chunks where the sequence started in a previous chunk
+        u = u + torch.einsum("hc,chpn->chpn", inj, h0[seq_end]) # add the initial states to the previously computed chunk end states, scaled by the decay at the last token in the chunk
+    
+    # 3. calculate the true chunk end state using segsum, only accounts for the final sequence in the chunk
+    log_g = A_cs[..., -1].masked_fill(~cont, -torch.inf) # (h, c), the total decay across each chunk but chunks where the sequence changes get set to -inf so segsum won't carry earlier chunks' states past it
+    S = torch.einsum("hzc,chpn->zhpn", torch.exp(segsum(log_g)), u)  # (c, h, p, n), true state at the end of chunk c = sum over all chunks before c, decayed by segsum(log_g)
+    S_prev = torch.cat([S.new_zeros(1, h, p, n), S[:-1]]) # shift S to get the true state at the start of each chunk
+
+    # 4. update outputs based on S_prev
+    cont_tok = sid == prev_end[:, None] # (c, q), identify tokens whose sequence continue from the previous chunk
+    state_decay_out = torch.exp(A_cs).masked_fill(~cont_tok, 0) # (h, c, q), per-token decay from the start of the chunk, 0 for tokens not continuing from the previous chunk
+    Y = Y + torch.einsum("clhn,chpn,hcl->clhp", Cc, S_prev, state_decay_out)
+
+    Y = Y.reshape(Tp, h, p)
+    B_flat, X_flat, C_flat = Bc.reshape(Tp, h, n), Xc.reshape(Tp, h, p), Cc.reshape(Tp, h, n)
+    j = torch.arange(q, device=dev)
+
+    # 5. add initial_states to the first chunk of each sequence (it was already propagated to all later chunks in step 2)
+    if has_init:
+        last_in_chunk = torch.minimum(ends, (starts // q) * q + q - 1)     # (N,)
+        idx = starts[:, None] + j                                          # (N, q)
+        valid = idx <= last_in_chunk[:, None]
+        idx = torch.where(valid, idx, starts[:, None])
+        expo = A_flat[:, idx] - A_flat_ex[:, starts][..., None]            # (h, N, q)
+        w = torch.exp(expo.masked_fill(~valid, -torch.inf))
+        Y_init = torch.einsum("nqhk,nhpk,hnq->nqhp", C_flat[idx], h0[:N], w)
+        Y = Y.index_add(0, idx[valid], Y_init[valid])
+
+    # 6. compute the final state of each sequence
+    ce = ends // q # (N,), the chunk holding the last token of each sequence
+    lo = torch.maximum(starts, ce * q) # first token of the sequence inside the identified chunk
+
+    idx = lo[:, None] + j # (N, q)
+    valid = idx <= ends[:, None]
+    idx = torch.where(valid, idx, ends[:, None])
+
+    A_end = A_flat[:, ends] # (h, N)
+    w = torch.exp((A_end[..., None] - A_flat[:, idx]).masked_fill(~valid, -torch.inf))  # (h, N, q)
+    final = torch.einsum("nqhk,hnq,nqhp->nhpk", B_flat[idx], w, X_flat[idx])  # (N, h, p, n), the final state of the sequence only accounting for the tokens in the last chunk
+
+    # add S_prev for all sequences that started in previous chunk
+    started_before = starts < ce * q
+    final = final + torch.einsum("hn,nhpk->nhpk", torch.exp(A_end.masked_fill(~started_before, -torch.inf)), S_prev[ce])
+    
+    if has_init:
+        # add initial_state for all sequences that started in the last chunk
+        expo = (A_end - A_flat_ex[:, starts]).masked_fill(started_before, -torch.inf)
+        final = final + torch.einsum("hn,nhpk->nhpk", torch.exp(expo), h0[:N])
+
+    return Y[:T], final
 
 
 class RMSNorm(nn.Module):
