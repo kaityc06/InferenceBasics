@@ -94,8 +94,10 @@ def ssd_packed(X, A, B, C, cu_seqlens, chunk_size=256, initial_states=None):
     dev, dt = X.device, X.dtype
     assert N >= 1 and T >= 1
     cu_seqlens = cu_seqlens.to(device=dev, dtype=torch.long)
-    starts, ends = cu_seqlens[:-1], cu_seqlens[1:] - 1 # first and last token of each sequence
-    seq_idx = torch.repeat_interleave(torch.arange(N, device=dev), cu_seqlens.diff())  # (T,), which sequence each token belongs tp
+    lens = cu_seqlens.diff()
+    empty = lens == 0 # (N,), identifies any zero-length sequences (happens during EMA in H-Net if the sequence only has 1 boundary byte)
+    starts, ends = cu_seqlens[:-1].clamp(max=T - 1), (cu_seqlens[1:] - 1).clamp(min=0) # first and last token of each sequence (clamped so empty sequences still index in bounds)
+    seq_idx = torch.repeat_interleave(torch.arange(N, device=dev), lens, output_size=T)  # (T,), which sequence each token belongs to
 
     q = min(chunk_size, 1 << (T - 1).bit_length()) # if T is small, we set the chunk size to T rounded up to the nearest power of 2
     pad = (-T) % q
@@ -163,7 +165,7 @@ def ssd_packed(X, A, B, C, cu_seqlens, chunk_size=256, initial_states=None):
     if has_init:
         last_in_chunk = torch.minimum(ends, (starts // q) * q + q - 1)     # (N,)
         idx = starts[:, None] + j                                          # (N, q)
-        valid = idx <= last_in_chunk[:, None]
+        valid = (idx <= last_in_chunk[:, None]) & ~empty[:, None]
         idx = torch.where(valid, idx, starts[:, None])
         expo = A_flat[:, idx] - A_flat_ex[:, starts][..., None]            # (h, N, q)
         w = torch.exp(expo.masked_fill(~valid, -torch.inf))
@@ -175,7 +177,7 @@ def ssd_packed(X, A, B, C, cu_seqlens, chunk_size=256, initial_states=None):
     lo = torch.maximum(starts, ce * q) # first token of the sequence inside the identified chunk
 
     idx = lo[:, None] + j # (N, q)
-    valid = idx <= ends[:, None]
+    valid = (idx <= ends[:, None]) & ~empty[:, None]
     idx = torch.where(valid, idx, ends[:, None])
 
     A_end = A_flat[:, ends] # (h, N)
@@ -183,13 +185,14 @@ def ssd_packed(X, A, B, C, cu_seqlens, chunk_size=256, initial_states=None):
     final = torch.einsum("nqhk,hnq,nqhp->nhpk", B_flat[idx], w, X_flat[idx])  # (N, h, p, n), the final state of the sequence only accounting for the tokens in the last chunk
 
     # add S_prev for all sequences that started in previous chunk
-    started_before = starts < ce * q
+    started_before = (starts < ce * q) & ~empty
     final = final + torch.einsum("hn,nhpk->nhpk", torch.exp(A_end.masked_fill(~started_before, -torch.inf)), S_prev[ce])
     
     if has_init:
         # add initial_state for all sequences that started in the last chunk
         expo = (A_end - A_flat_ex[:, starts]).masked_fill(started_before, -torch.inf)
         final = final + torch.einsum("hn,nhpk->nhpk", torch.exp(expo), h0[:N])
+        final = torch.where(empty[:, None, None, None], h0[:N], final) # empty sequences pass their initial state through unchanged
 
     return Y[:T], final
 
