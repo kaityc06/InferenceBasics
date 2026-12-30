@@ -8,6 +8,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from mamba2 import InferenceCache, Mamba2Block, Mamba2Config, causal_conv1d_packed
+from hnet import MambaStack, _stack_mamba, _unstack_mamba
 
 # Mamba2Block does its math in fp32 (.float()) whatever the input dtype, and the packed SSD sums in a different order than
 # ssd_chunked, so results agree up to fp32 round-off (~1e-7 relative). A real bug shows up as an O(1) error.
@@ -33,15 +34,27 @@ CASES = [
 ]
 
 
-def _block(seed=0):
-    torch.manual_seed(seed)
-    block = Mamba2Block(CFG).double()
+def _init_mixer(block):
     with torch.no_grad():  # dt_bias, A_log and D are torch.empty until a checkpoint is loaded
         block.dt_bias.normal_(0, 0.5)
         block.A_log.uniform_(-1, 1)
         block.D.normal_()
         block.conv1d.bias.normal_(0, 0.1)
+
+
+def _block(seed=0):
+    torch.manual_seed(seed)
+    block = Mamba2Block(CFG).double()
+    _init_mixer(block)
     return block
+
+
+def _stack(seed=0, n_layers=3):
+    torch.manual_seed(seed)
+    stack = MambaStack(CFG, n_layers).double()
+    for layer in stack.layers:
+        _init_mixer(layer.mixer)
+    return stack
 
 
 def _states(N, fresh, g):
@@ -101,6 +114,43 @@ def _check_conv(lens, seed=0):
             assert err < TOL, f"conv out, lens={lens} seq={i}: err={err:.1e}"
 
 
+def _check_stack(lens, fresh, seed=0):
+    # MambaStack.forward_packed through the same stack / unstack round trip the backbone uses, against
+    # MambaStack.forward on each sequence with its own batch-1 caches (how the engine stores each request's cache)
+    stack, g = _stack(seed), torch.Generator().manual_seed(seed)
+    T = sum(lens)
+    x = torch.randn(T, CFG.d_model, generator=g, dtype=torch.float64)
+    cu = torch.tensor([0] + lens).cumsum(0)
+
+    seq_caches = [stack.alloc_cache(1, None, torch.float64) for _ in lens]  # [sequence][layer]
+    if not fresh:
+        for caches in seq_caches:
+            for c in caches:
+                c.conv_state.copy_(torch.randn(c.conv_state.shape, generator=g, dtype=torch.float64))
+                c.ssm_state.copy_(torch.randn(c.ssm_state.shape, generator=g, dtype=torch.float64))
+    ref_caches = [[InferenceCache(c.conv_state.clone(), c.ssm_state.clone()) for c in caches] for caches in seq_caches]
+
+    with torch.no_grad():
+        stacked = _stack_mamba(seq_caches)
+        out = stack.forward_packed(x, stacked, cu)
+        _unstack_mamba(stacked, seq_caches)
+
+        ref_out, o = [], 0
+        for l, caches in zip(lens, ref_caches):
+            if l:
+                ref_out.append(stack(x[None, o:o + l], caches)[0])
+            o += l
+        ref_out = torch.cat(ref_out)
+
+    errs = {"out": _rel_err(out, ref_out)}
+    for i, (got, ref) in enumerate(zip(seq_caches, ref_caches)):
+        for layer, (cg, cr) in enumerate(zip(got, ref)):
+            errs[f"seq{i}.layer{layer}.conv"] = _rel_err(cg.conv_state, cr.conv_state)
+            errs[f"seq{i}.layer{layer}.ssm"] = _rel_err(cg.ssm_state, cr.ssm_state)
+    bad = {k: v for k, v in errs.items() if not v < TOL}
+    assert not bad, f"lens={lens} fresh={fresh}: " + " ".join(f"{k}={v:.1e}" for k, v in bad.items())
+
+
 def test_conv_packed():
     for _, lens in CASES:
         _check_conv(lens)
@@ -116,10 +166,22 @@ def test_forward_packed_continuing():
         _check_block(lens, fresh=False)
 
 
+def test_stack_packed_fresh():
+    for _, lens in CASES:
+        _check_stack(lens, fresh=True)
+
+
+def test_stack_packed_continuing():
+    for _, lens in CASES:
+        _check_stack(lens, fresh=False)
+
+
 if __name__ == "__main__":
     checks = [("conv", lambda lens: _check_conv(lens)),
               ("block fresh", lambda lens: _check_block(lens, fresh=True)),
-              ("block continuing", lambda lens: _check_block(lens, fresh=False))]
+              ("block continuing", lambda lens: _check_block(lens, fresh=False)),
+              ("stack fresh", lambda lens: _check_stack(lens, fresh=True)),
+              ("stack continuing", lambda lens: _check_stack(lens, fresh=False))]
     total = failed = 0
     for name, lens in CASES:
         for label, fn in checks:

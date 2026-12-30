@@ -91,6 +91,13 @@ class MambaStack(nn.Module):
             r = layer(r, x.dtype, lambda h: layer.mixer(h, c)) # runs Block.forward() with run_mixer as Mamba2Block.forward()
         return self.rmsnorm(r, x.dtype)
 
+    def forward_packed(self, x, caches, cu_seqlens):
+        cu_seqlens = cu_seqlens.to(device=x.device, dtype=torch.long) # move once here instead of once per layer
+        r = x.float()
+        for layer, c in zip(self.layers, caches):
+            r = layer(r, x.dtype, lambda h: layer.mixer.forward_packed(h, c, cu_seqlens)) # runs Block.forward() with run_mixer as Mamba2Block.forward_packed()
+        return self.rmsnorm(r, x.dtype)
+
     def step(self, x, caches):
         r = x.float()
         for layer, c in zip(self.layers, caches):
