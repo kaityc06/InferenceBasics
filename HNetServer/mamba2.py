@@ -197,6 +197,44 @@ def ssd_packed(X, A, B, C, cu_seqlens, chunk_size=256, initial_states=None):
     return Y[:T], final
 
 
+## packed causal depthwise convolution
+"""
+x: (T, D), all N sequences are packed along the T axis
+conv_state: (N, D, K), the last K raw inputs each sequence saw before this slice (all zeros for a fresh sequence)
+cu_seqlens: (N+1,), the index in x that each sequence starts / ends at
+weight: (D, 1, K), bias: (D,), the depthwise nn.Conv1d parameters (groups=D)
+returns out: (T, D) fp32 conv output (before SiLU), new_conv_state: (N, D, K) the last K raw inputs of each sequence
+"""
+def causal_conv1d_packed(x, conv_state, cu_seqlens, weight, bias):
+    T, D = x.shape
+    N, _, K = conv_state.shape
+    dev = x.device
+    cu_seqlens = cu_seqlens.to(device=dev, dtype=torch.long)
+    lens = cu_seqlens.diff()
+    seq_idx = torch.repeat_interleave(torch.arange(N, device=dev), lens, output_size=T)  # (T,), which sequence each token belongs to
+    tok = torch.arange(T, device=dev)
+
+    # build an extended buffer where every sequence is preceded by its K-1 most recent cached inputs
+    E = T + N * (K - 1)
+    seg_start = cu_seqlens[:-1] + torch.arange(N, device=dev) * (K - 1)  # (N,), where each sequence's segment starts in the buffer
+    ext = x.new_empty(E, D)
+    ext[tok + (seq_idx + 1) * (K - 1)] = x  # token t is shifted right by K-1 for every segment up to and including its own
+    state_pos = seg_start[:, None] + torch.arange(K - 1, device=dev)    # (N, K-1), where each sequence's cached inputs go
+    ext[state_pos.reshape(-1)] = conv_state[..., 1:].transpose(1, 2).reshape(-1, D).to(x.dtype)
+
+    # perform convolution over the whole buffer and keep the relevant indices for out
+    y = F.conv1d(ext.T[None].float(), weight.float(), bias.float(), groups=D)[0]  # (D, E - (K-1))
+    out = y[:, tok + seq_idx * (K - 1)].T                                          # (T, D)
+
+    # new conv state = the last K raw inputs of each segment (taken from ext so cached inputs fill in when the sequence is shorter than K)
+    seg_end = seg_start + (K - 1) + lens                                           # (N,), one past each segment's last position
+    idx = (seg_end[:, None] - K + torch.arange(K, device=dev)).clamp(min=0)        # (N, K)
+    new_state = ext[idx].transpose(1, 2)                                           # (N, D, K)
+    # zero-length sequences keep their state
+    new_state = torch.where((lens == 0)[:, None, None], conv_state.to(x.dtype), new_state)
+    return out, new_state
+
+
 class RMSNorm(nn.Module):
     """x * rsqrt(mean(x^2) + eps) * w, all in fp32, cast back to the input dtype."""
 
@@ -330,6 +368,36 @@ class Mamba2Block(nn.Module):
 
         if cache is not None:
             cache.ssm_state.copy_(final_state)
+
+        # gated SiLU, RMSNorm, and linear projection
+        return self.out_proj(self.norm(y, z))
+
+    # packed prefill path, N sequences packed along T
+    # u: (T, d_model)
+    # cache: InferenceCache with batch N, updated in place
+    # cu_seqlens: (N+1,), the index in u that each sequence starts / ends at
+    def forward_packed(self, u, cache: InferenceCache, cu_seqlens):
+        cfg = self.cfg
+        T = u.shape[0]
+        A = -torch.exp(self.A_log.float())                     # (h,)
+
+        z, xBC, dt = self._split_proj(self.in_proj(u))         # (T, ·)
+        dt = self._dt(dt)                                      # (T, h) fp32
+
+        # packed causal convolution and SiLU (fp32 math, rounded to model dtype like the kernel)
+        xBC, conv_state = causal_conv1d_packed(xBC, cache.conv_state, cu_seqlens, self.conv1d.weight, self.conv1d.bias)
+        cache.conv_state.copy_(conv_state)
+        xBC = F.silu(xBC).to(u.dtype)
+        x, B, C = self._split_xBC(xBC)
+        x = x.reshape(T, cfg.nheads, cfg.headdim).float()
+        B, C = self._expand_groups(B).float(), self._expand_groups(C).float()
+
+        # packed SSD, each sequence starting from its own cached state
+        y, final_states = ssd_packed(x * dt[..., None], A * dt, B, C, cu_seqlens, cfg.chunk_size,
+                                     initial_states=cache.ssm_state.float())
+        y = y + x * self.D.float()[:, None]
+        y = y.reshape(T, cfg.d_inner).to(u.dtype)
+        cache.ssm_state.copy_(final_states)
 
         # gated SiLU, RMSNorm, and linear projection
         return self.out_proj(self.norm(y, z))
