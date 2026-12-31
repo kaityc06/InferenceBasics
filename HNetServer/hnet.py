@@ -5,7 +5,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from mamba2 import InferenceCache, Mamba2Block, Mamba2Config, RMSNorm, ssd_chunked
+from mamba2 import InferenceCache, Mamba2Block, Mamba2Config, RMSNorm, ssd_chunked, ssd_packed
 from transformer import CausalSelfAttention, KVCache, SwiGLU
 
 BOS, EOS = 254, 255
@@ -122,26 +122,40 @@ class TransformerStack(nn.Module):
         return KVCache(torch.zeros(shape, device=device, dtype=dtype),
                        torch.zeros(shape, device=device, dtype=dtype))
 
-    # pos is number of tokens already in the cache 
+    # pos: number of tokens already in the cache 
     def forward(self, x, cache: KVCache | None = None, pos: int = 0):
+        positions = torch.arange(pos, pos + x.shape[1], device=x.device, dtype=torch.float32)
         r = x.float()
         for i, layer in enumerate(self.layers):
             c = None if cache is None else KVCache(cache.k[i], cache.v[i])
-            r = layer(r, x.dtype, lambda h: layer.mixer(h, c, pos))
+            r = layer(r, x.dtype, lambda h: layer.mixer(h, c, pos, positions))
         return self.rmsnorm(r, x.dtype)
 
-    # batched decode over sequences with different cache lengths. x: (b, 1, d),
+    # x: (M, d), every sequence's new tokens packed along M
+    # caches: one KVCache (n_layers, 1, max_len, h, d) per sequence
+    # pos: number of tokens already in each cache
+    # lens: number of new tokens per sequence
+    def forward_packed(self, x, caches: list[KVCache], pos: list[int], lens: list[int]):
+        positions = torch.tensor([p + j for p, l in zip(pos, lens) for j in range(l)], device=x.device, dtype=torch.float32)
+        r = x.float()
+        for i, layer in enumerate(self.layers):
+            layer_caches = [KVCache(c.k[i], c.v[i]) for c in caches]  # each element in list is (1, max_len, h, d)
+            r = layer(r, x.dtype, lambda h: layer.mixer.forward_packed(h, layer_caches, pos, lens, positions))
+        return self.rmsnorm(r, x.dtype)
+
+    # batched decode over sequences with different cache lengths
+    # x: (b, 1, d)
     # cache: KVCache (n_layers, b, L, h, d) with every row right-padded
     # pos: one int per row
     def step_ragged(self, x, cache: KVCache, pos: list[int]):
-        # the position tensor and mask are the same for every layer, so build them once per step
         pos_t = torch.tensor(pos, device=x.device)
+        positions = pos_t.float()[:, None]
         L = cache.k.shape[2]
         mask = (torch.arange(L, device=x.device)[None, :] <= pos_t[:, None])[:, None, None, :]  # (b, 1, 1, L)
         r = x.float()
         for i, layer in enumerate(self.layers):
             c = KVCache(cache.k[i], cache.v[i])
-            r = layer(r, x.dtype, lambda h: layer.mixer.step_ragged(h, c, pos_t, mask))
+            r = layer(r, x.dtype, lambda h: layer.mixer.step_ragged(h, c, pos_t, mask, positions))
         return self.rmsnorm(r, x.dtype)
 
 
@@ -158,6 +172,9 @@ class MainNetwork(nn.Module):
 
     def forward(self, x, caches=None, pos=0):
         return self.main_network(self._pad(x), caches, pos)[..., :x.shape[-1]]
+
+    def forward_packed(self, x, caches, pos, lens):
+        return self.main_network.forward_packed(self._pad(x), caches, pos, lens)[..., :x.shape[-1]]
 
     def step_ragged(self, x, cache, pos):
         return self.main_network.step_ragged(self._pad(x), cache, pos)[..., :x.shape[-1]]
@@ -187,6 +204,28 @@ class RoutingModule(nn.Module):
         p = torch.cat([first, p], dim=1)
         return p, p > 0.5
 
+    # h: (T, d) encoder output of every sequence packed along T
+    # prev_h: (N, d) encoder output of the last byte of the previous prefill slice (b, d) (any value for fresh sequences, it is ignored)
+    # starts: (N,) index in h of each sequence's first byte
+    # fresh: (N,) bool, True if the slice starts the sequence
+    # returns p: (T,) and boundary: (T,) bool
+    def forward_packed(self, h, prev_h, starts, fresh):
+        q = F.normalize(self.q_proj_layer(h), dim=-1)
+        k = F.normalize(self.k_proj_layer(h), dim=-1)
+        # byte t is compared with byte t-1
+        q_prev = torch.roll(q, 1, dims=0)
+        # for each sequence's "first" byte, compare to prev_h
+        q_prev[starts] = F.normalize(self.q_proj_layer(prev_h), dim=-1)
+
+        p = torch.clamp((1 - torch.einsum("td,td->t", q_prev, k)) / 2, min=0.0, max=1.0)
+
+        # build mask that is True at the first byte of fresh sequences
+        first_fresh = torch.zeros_like(p, dtype=torch.bool)
+        first_fresh[starts] = fresh
+        # for such bytes, set p to 1 so that it always starts the first chunk
+        p = torch.where(first_fresh, torch.ones_like(p), p)
+        return p, p > 0.5
+
     # h, prev_h: (b, d)
     def step(self, h, prev_h):
         p = self._prob(prev_h, h, "bd,bd->b")
@@ -205,6 +244,21 @@ def dechunk_ema(z, p, initial=None):
     init = None if initial is None else initial.float()[:, None, :, None]  # (b, h=1, p=d, n=1)
     y, _ = ssd_chunked(X, A, ones, ones, chunk_size=256, initial_state=init)
     return y[:, :, 0]                                          # (b, m, d) fp32
+
+
+# z: (M, d) main-network outputs of every sequence's chunks packed along M
+# p: (M,) boundary probabilities
+# cu_chunks: (N+1,) chunk offsets of each sequence (zero-length sequences allowed)
+# initial: (N, d) each sequence's EMA value at the end of its previous slice (zeros for a fresh sequence)
+# returns the EMA after every chunk (M, d) fp32 and the EMA at the end of each sequence (N, d) fp32
+def dechunk_ema_packed(z, p, cu_chunks, initial):
+    M, d = z.shape
+    X = (p[:, None] * z.float())[:, None, :]                   # (M, 1, d)
+    A = torch.log1p(-p)[:, None]                               # (M, 1)
+    ones = torch.ones(M, 1, 1, device=z.device)                # B = C = 1
+    init = initial.float()[:, None, :, None]                   # (N, h=1, p=d, n=1)
+    y, final = ssd_packed(X, A, ones, ones, cu_chunks, chunk_size=256, initial_states=init)
+    return y[:, 0], final[:, 0, :, 0]
 
 
 @dataclass
@@ -268,6 +322,62 @@ class HNetBackbone(nn.Module):
 
         # decoder
         return self.decoder(self._residual(h, out), None if cache is None else cache.decoder)
+
+    # x: (T, d)
+    # caches: one HNetCache per sequence
+    # seqlens: bytes in each sequence's slice (each >= 1)
+    # returns the decoder output (T, d)
+    def forward_packed(self, x, caches: list[HNetCache], seqlens: list[int]):
+        assert len(caches) == len(seqlens) and all(l > 0 for l in seqlens), "every sequence needs at least one byte"
+        dev, N, T, d = x.device, len(seqlens), x.shape[0], x.shape[-1]
+        cu = torch.tensor([0] + seqlens, device=dev).cumsum(0)                            # (N+1,) byte offsets
+        starts, ends = cu[:-1], cu[1:] - 1                                                 # first and last byte of each sequence
+        seq_idx = torch.repeat_interleave(torch.arange(N, device=dev), cu.diff(), output_size=T)  # (T,) which sequence each byte belongs to
+        fresh = torch.tensor([c.last_h is None for c in caches], device=dev)              # (N,) True if this slice starts the sequence
+        zero = x.new_zeros(1, d)
+        prev_h = torch.cat([zero if c.last_h is None else c.last_h for c in caches])       # (N, d) encoder output of the byte before each slice
+        prev_ema = torch.cat([zero if c.last_value is None else c.last_value for c in caches])  # (N, d) EMA value of the byte before each slice
+
+        # encoder
+        enc = _stack_mamba([c.encoder for c in caches])
+        h = self.encoder.forward_packed(x, enc, cu)                                         # (T, d)
+        _unstack_mamba(enc, [c.encoder for c in caches])
+
+        # route + chunk
+        p, boundary = self.routing_module.forward_packed(h, prev_h, starts, fresh)
+        chunks = h[boundary]                                                               # (M, d)
+        chunk_seq = seq_idx[boundary]                                                      # (M,) which sequence each chunk belongs to
+        m = torch.bincount(chunk_seq, minlength=N).tolist()                                # chunks per sequence
+        M = sum(m)
+        cu_chunks = torch.tensor([0] + m, device=dev).cumsum(0)                            # (N+1,) chunk offsets
+
+        # main network over chunks, then EMA on its outputs
+        if M:
+            z = self.main_network.forward_packed(chunks, [c.main for c in caches], [c.main_len for c in caches], m)
+            p_c = p[boundary].float().clamp(1e-4, 1 - 1e-4)
+            ema, _ = dechunk_ema_packed(z, p_c, cu_chunks, prev_ema)                         # (M, d) fp32
+        else:
+            ema = h.new_zeros(0, d, dtype=torch.float32)
+
+        # decompress the chunks into byte-granularity by copying each chunk's EMA value to the bytes that belong to that chunk
+        # bytes before the current prefill slice's first boundary byte belong to the previous slice's last chunk, so they should be assigned prev_ema
+        # build lookup table [prev_ema, ema] and index into it
+        table = h.new_empty(M + N, d, dtype=torch.float32)
+        table[cu_chunks[:-1] + torch.arange(N, device=dev)] = prev_ema.float()
+        table[torch.arange(M, device=dev) + chunk_seq + 1] = ema
+        out = table[boundary.long().cumsum(0) + seq_idx].to(h.dtype)                       # (T, d)
+
+        # update caches
+        last_h, last_value = h[ends], out[ends]                                            # (N, d) each, copies (not views of h / out)
+        for i, c in enumerate(caches):
+            c.main_len += m[i]
+            c.last_h, c.last_value = last_h[i:i + 1], last_value[i:i + 1]
+
+        # decoder
+        dec = _stack_mamba([c.decoder for c in caches])
+        y = self.decoder.forward_packed(self._residual(h, out), dec, cu)
+        _unstack_mamba(dec, [c.decoder for c in caches])
+        return y
 
     # x: (b, 1, d)
     def step_batched(self, x, caches: list[HNetCache]):
@@ -359,6 +469,15 @@ class HNetLM(nn.Module):
     # input_ids: (1, l)
     def forward(self, input_ids, cache=None):
         return self.lm_head(self.backbone(self.embeddings(input_ids), cache))
+
+    # input_ids: (T,) 
+    # caches: one HNetCache per sequence
+    # seqlens: number of bytes per sequence
+    # returns the logits of each sequence's last byte: (N, vocab)
+    def forward_packed(self, input_ids, caches, seqlens):
+        y = self.backbone.forward_packed(self.embeddings(input_ids), caches, seqlens)
+        last = torch.tensor(seqlens, device=y.device).cumsum(0) - 1
+        return self.lm_head(y[last])
 
     # input_ids: (b, 1), caches: one HNetCache (batch 1) per row
     def step_batched(self, input_ids, caches):

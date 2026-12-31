@@ -22,8 +22,7 @@ class CausalSelfAttention(nn.Module):
 
     # positional encoding applied to q and k (not v)
     # x: (..., h, d)
-    # positions: float32 position of each token, with shape x.shape[:-2] (or broadcastable to it): (s,) in forward(),
-    # (b, 1) in step_ragged(), (M,) in forward_packed(); TransformerStack builds it once per call and passes it to every layer
+    # positions: float32 position of each token, (s,) in forward(), (b, 1) in step_ragged(), (M,) in forward_packed() for TransformerStack
     def _rope(self, x, positions):
         r = self.rotary_dim
         inv_freq = 1.0 / self.rotary_base ** (
@@ -38,7 +37,7 @@ class CausalSelfAttention(nn.Module):
     # x: (b, s, d_model)
     # assumes that all sequences in the batch are the same length (does not add padding, all rows share one KV cache), since in practice this is only run for batchs size 1
     # pos: position of the first new token (= number of tokens already in the cache), > 0 only when continuing a chunked prefill
-    # positions: (s,) float RoPE positions of the new tokens (pos, pos+1, ..., pos+s-1)
+    # positions: (s,) float positions of the new tokens, RoPE not applied yet
     def forward(self, x, cache: KVCache | None, pos: int, positions):
         assert pos == 0 or cache is not None, "continuing a prefill needs the cache"
         b, s, _ = x.shape
@@ -72,7 +71,7 @@ class CausalSelfAttention(nn.Module):
     # caches: one KVCache per sequence, the new keys / values are written in at pos[i]
     # pos: number of tokens already in each sequence's cache
     # lens: number of new tokens per sequence (sum = M)
-    # positions: (M,) float RoPE position of each new token (pos[i] + its index within the sequence)
+    # positions: (M,) float position of each new token, RoPE not applied yet
     def forward_packed(self, x, caches: list[KVCache], pos: list[int], lens: list[int], positions):
         M = x.shape[0]
         q, k, v = self.Wqkv(x).view(M, 3, self.h, self.d).unbind(1)  # (M, h, d), one batched projection for every sequence
@@ -101,7 +100,7 @@ class CausalSelfAttention(nn.Module):
     # cache: KVCache (b, L, h, d), rows are right-padded
     # pos: LongTensor (b,) = how many tokens each row's cache already holds (where the new token goes)
     # mask: (b, 1, 1, L) bool, True = real key
-    # positions: (b, 1) float RoPE position of each row's new token (= pos as float)
+    # positions: (b, 1) float position of each row's new token, RoPE not appleid yet
     def step_ragged(self, x, cache: KVCache, pos, mask, positions):
         b = x.shape[0]
         assert x.shape[1] == 1
