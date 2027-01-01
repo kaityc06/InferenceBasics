@@ -10,8 +10,8 @@ DTYPE = "bfloat16"   # weights/activations dtype (Mamba's D and the residual pro
 DEVICE = None        # None = auto-pick cuda > mps > cpu; or set "cuda", "mps", "cpu"
 
 # batching
-MAX_BATCH_SIZE = 8           # most requests decoded together; more wait in a queue
-PREFILL_CHUNK_BYTES = 512    # most prompt bytes prefilled per iteration, summed over every request packed into that iteration (chunked prefill: longer prompts are split across iterations); bounds how long new arrivals pause decoding and the packed prefill's peak memory (it grows with this total). With one request the slice is padded up to the Mamba SSD chunk size (256), so keep it a multiple of that
+MAX_BATCH_SIZE = 8           # max requests that have been started and not yet finished, limits amount of memory currently being occupied
+PREFILL_CHUNK_BYTES = 512    # max prompt bytes prefilled per iteration, summed over every request packed into that iteration (chunked prefill: longer prompts are split across iterations); bounds how long new arrivals pause decoding and the packed prefill's peak memory (it grows with this total). With one request the slice is padded up to the Mamba SSD chunk size (256), so keep it a multiple of that
 
 # generation
 MAX_PROMPT_BYTES = 4096  # longer prompts keep only their last MAX_PROMPT_BYTES bytes
